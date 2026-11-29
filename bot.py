@@ -61,7 +61,18 @@ class OpenShockBot(discord.Client):
             status=parse_presence(DEFAULT_PRESENCE),
             activity=build_activity(DEFAULT_ACTIVITY_TYPE, DEFAULT_STATUS_TEXT),
         )
-        self.tree = app_commands.CommandTree(self)
+        self.tree = app_commands.CommandTree(
+            self,
+            allowed_contexts=app_commands.AppCommandContext(
+                guild=True,
+                dm_channel=True,
+                private_channel=True,
+            ),
+            allowed_installs=app_commands.AppInstallationType(
+                guild=True,
+                user=True,
+            ),
+        )
         self.http_session: aiohttp.ClientSession | None = None
 
     async def setup_hook(self) -> None:
