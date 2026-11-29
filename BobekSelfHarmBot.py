@@ -279,25 +279,46 @@ async def check_shocker_state(
         return "error", f"❌ Error (`{exc}`)", None, None
 
 
+async def fetch_hub_name(session: aiohttp.ClientSession, device_id: str) -> str | None:
+    try:
+        async with session.get(f"{API_BASE_URL}/1/devices/{device_id}") as resp:
+            if 200 <= resp.status < 300:
+                data = (await resp.json()).get("data") or {}
+                return data.get("name")
+    except Exception:
+        pass
+    return None
+
+
 async def check_hub_state(
     session: aiohttp.ClientSession,
     device_id: str | None,
 ) -> tuple[str, str]:
-    """Check whether the shocker's hub is connected to an OpenShock gateway."""
+    """Check whether the shocker's hub is connected to an OpenShock gateway and fetch its name."""
     if not device_id:
         return "unknown", "⚠️ Unknown (shocker lookup failed)"
-    try:
-        async with session.get(f"{API_BASE_URL}/1/devices/{device_id}/lcg") as resp:
-            if resp.status == 200:
-                lcg_data = (await resp.json()).get("data") or {}
-                country = lcg_data.get("country")
-                detail = f"Online ({country})" if country else "Online"
-                return "ok", f"✅ {detail}"
-            if resp.status == 404:
-                return "offline", "❌ Offline"
-            return "error", f"❌ Error (HTTP `{resp.status}`)"
-    except Exception as exc:
-        return "error", f"❌ Error (`{exc}`)"
+
+    async def fetch_lcg() -> tuple[str, str]:
+        try:
+            async with session.get(f"{API_BASE_URL}/1/devices/{device_id}/lcg") as resp:
+                if resp.status == 200:
+                    lcg_data = (await resp.json()).get("data") or {}
+                    country = lcg_data.get("country")
+                    detail = f"Online ({country})" if country else "Online"
+                    return "ok", f"✅ {detail}"
+                if resp.status == 404:
+                    return "offline", "❌ Offline"
+                return "error", f"❌ Error (HTTP `{resp.status}`)"
+        except Exception as exc:
+            return "error", f"❌ Error (`{exc}`)"
+
+    (hub_key, hub_text), hub_name = await asyncio.gather(
+        fetch_lcg(),
+        fetch_hub_name(session, device_id),
+    )
+    if hub_name:
+        hub_text = f"{hub_text} (`{hub_name}`)"
+    return hub_key, hub_text
 
 
 @client.tree.command(
