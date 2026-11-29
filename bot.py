@@ -14,7 +14,9 @@ OPENSHOCK_API_TOKEN = os.environ["OPENSHOCK_API_TOKEN"]
 OPENSHOCK_SHOCKER_UUID = os.environ["OPENSHOCK_SHOCKER_UUID"]
 
 ADMIN_USER_ID = 447226311031652362
-CONTROL_URL = "https://api.openshock.app/2/shockers/control"
+API_BASE_URL = "https://api.openshock.app"
+CONTROL_URL = f"{API_BASE_URL}/2/shockers/control"
+SHOCKER_URL = f"{API_BASE_URL}/1/shockers/{OPENSHOCK_SHOCKER_UUID}"
 
 DEFAULT_STATUS_TEXT = os.getenv("BOT_STATUS_TEXT", "")
 DEFAULT_ACTIVITY_TYPE = os.getenv("BOT_ACTIVITY_TYPE", "Custom")
@@ -201,6 +203,79 @@ async def status(
         msg = f"Updated status to **{activity_type}**: `{text.strip()}` (presence: `{presence}`)."
 
     await interaction.response.send_message(msg, ephemeral=ephemeral)
+
+
+@client.tree.command(
+    name="ping",
+    description="Check if the OpenShock API and shocker are unpaused and working.",
+)
+@app_commands.describe(
+    ephemeral="Only show the response to you (default: False)",
+)
+async def ping(
+    interaction: discord.Interaction,
+    ephemeral: bool = False,
+) -> None:
+    await interaction.response.defer(ephemeral=ephemeral)
+
+    bot_ms = round(client.latency * 1000)
+    t0 = time.perf_counter()
+
+    try:
+        assert client.http_session is not None
+        async with client.http_session.get(SHOCKER_URL) as resp:
+            api_ms = (time.perf_counter() - t0) * 1000
+            if not (200 <= resp.status < 300):
+                body = await resp.text()
+                await interaction.followup.send(
+                    f"❌ OpenShock API error (HTTP `{resp.status}`, {api_ms:.0f} ms): `{body[:200]}`\n"
+                    f"Bot latency: `{bot_ms} ms`",
+                    ephemeral=ephemeral,
+                )
+                return
+
+            payload = await resp.json()
+            data = payload.get("data") or {}
+            shocker_name = data.get("name", "Shocker")
+            is_paused = data.get("isPaused")
+            device_id = data.get("device")
+
+        hub_online: bool | None = None
+        hub_detail = "Unknown"
+        if device_id:
+            async with client.http_session.get(f"{API_BASE_URL}/1/devices/{device_id}/lcg") as lcg_resp:
+                if lcg_resp.status == 200:
+                    lcg_data = (await lcg_resp.json()).get("data") or {}
+                    country = lcg_data.get("country")
+                    hub_online = True
+                    hub_detail = f"Online ({country})" if country else "Online"
+                elif lcg_resp.status == 404:
+                    hub_online = False
+                    hub_detail = "Offline"
+
+        if is_paused is True:
+            state_line = "⏸️ **Paused**"
+        elif hub_online is False:
+            state_line = "⚠️ **Unpaused, but hub is offline**"
+        elif is_paused is False:
+            state_line = "✅ **Unpaused & Working**"
+        else:
+            state_line = "⚠️ **API reachable (pause state unknown)**"
+
+        pause_text = "Yes" if is_paused is True else ("No" if is_paused is False else "Unknown")
+        await interaction.followup.send(
+            f"{state_line}\n"
+            f"- **Shocker:** `{shocker_name}` (Paused: `{pause_text}`)\n"
+            f"- **Hub:** `{hub_detail}`\n"
+            f"- **Latency:** API `{api_ms:.0f} ms` | Bot `{bot_ms} ms`",
+            ephemeral=ephemeral,
+        )
+    except Exception as exc:
+        await interaction.followup.send(
+            f"❌ Failed to reach OpenShock API: `{exc}`\n"
+            f"Bot latency: `{bot_ms} ms`",
+            ephemeral=ephemeral,
+        )
 
 
 if __name__ == "__main__":
