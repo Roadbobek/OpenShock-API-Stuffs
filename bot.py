@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from typing import Literal
@@ -205,9 +206,92 @@ async def status(
     await interaction.response.send_message(msg, ephemeral=ephemeral)
 
 
+async def check_api_state(session: aiohttp.ClientSession) -> tuple[str, str, float | None]:
+    """Check API reachability, token auth, and token pause state without actuating any shocker."""
+    t0 = time.perf_counter()
+    try:
+        async with session.post(CONTROL_URL, json={"shocks": []}) as resp:
+            ms = (time.perf_counter() - t0) * 1000
+            if 200 <= resp.status < 300 or resp.status == 400:
+                return "ok", "✅ Working (Unpaused)", ms
+
+            err_type = None
+            err_msg = None
+            try:
+                body = await resp.json()
+                if isinstance(body, dict):
+                    err_type = body.get("type")
+                    err_msg = body.get("message") or body.get("title")
+            except Exception:
+                err_msg = (await resp.text())[:150]
+
+            if resp.status == 403 and err_type == "ApiToken.Paused":
+                return "paused", "⏸️ Paused", ms
+
+            detail = err_msg or err_type or f"HTTP {resp.status}"
+            return "error", f"❌ Error (HTTP `{resp.status}`: `{detail}`)", ms
+    except Exception as exc:
+        return "error", f"❌ Error (`{exc}`)", None
+
+
+async def check_shocker_state(
+    session: aiohttp.ClientSession,
+) -> tuple[str, str, str | None, float | None]:
+    """Check shocker lookup and pause state."""
+    t0 = time.perf_counter()
+    try:
+        async with session.get(SHOCKER_URL) as resp:
+            ms = (time.perf_counter() - t0) * 1000
+            if not (200 <= resp.status < 300):
+                err_msg = None
+                try:
+                    body = await resp.json()
+                    if isinstance(body, dict):
+                        err_msg = body.get("message") or body.get("title") or body.get("type")
+                except Exception:
+                    err_msg = (await resp.text())[:150]
+                detail = err_msg or f"HTTP {resp.status}"
+                return "error", f"❌ Error (HTTP `{resp.status}`: `{detail}`)", None, ms
+
+            payload = await resp.json()
+            data = payload.get("data") or {}
+            name = data.get("name", "Shocker")
+            is_paused = data.get("isPaused")
+            device_id = data.get("device")
+
+            if is_paused is True:
+                return "paused", f"⏸️ Paused (`{name}`)", device_id, ms
+            if is_paused is False:
+                return "ok", f"✅ Unpaused (`{name}`)", device_id, ms
+            return "unknown", f"⚠️ Unknown (`{name}`)", device_id, ms
+    except Exception as exc:
+        return "error", f"❌ Error (`{exc}`)", None, None
+
+
+async def check_hub_state(
+    session: aiohttp.ClientSession,
+    device_id: str | None,
+) -> tuple[str, str]:
+    """Check whether the shocker's hub is connected to an OpenShock gateway."""
+    if not device_id:
+        return "unknown", "⚠️ Unknown (shocker lookup failed)"
+    try:
+        async with session.get(f"{API_BASE_URL}/1/devices/{device_id}/lcg") as resp:
+            if resp.status == 200:
+                lcg_data = (await resp.json()).get("data") or {}
+                country = lcg_data.get("country")
+                detail = f"Online ({country})" if country else "Online"
+                return "ok", f"✅ {detail}"
+            if resp.status == 404:
+                return "offline", "❌ Offline"
+            return "error", f"❌ Error (HTTP `{resp.status}`)"
+    except Exception as exc:
+        return "error", f"❌ Error (`{exc}`)"
+
+
 @client.tree.command(
     name="ping",
-    description="Check if the OpenShock API and shocker are unpaused and working.",
+    description="Check OpenShock API, shocker, and hub states.",
 )
 @app_commands.describe(
     ephemeral="Only show the response to you (default: False)",
@@ -219,63 +303,48 @@ async def ping(
     await interaction.response.defer(ephemeral=ephemeral)
 
     bot_ms = round(client.latency * 1000)
-    t0 = time.perf_counter()
+    assert client.http_session is not None
 
-    try:
-        assert client.http_session is not None
-        async with client.http_session.get(SHOCKER_URL) as resp:
-            api_ms = (time.perf_counter() - t0) * 1000
-            if not (200 <= resp.status < 300):
-                body = await resp.text()
-                await interaction.followup.send(
-                    f"❌ OpenShock API error (HTTP `{resp.status}`, {api_ms:.0f} ms): `{body[:200]}`\n"
-                    f"Bot latency: `{bot_ms} ms`",
-                    ephemeral=ephemeral,
-                )
-                return
-
-            payload = await resp.json()
-            data = payload.get("data") or {}
-            shocker_name = data.get("name", "Shocker")
-            is_paused = data.get("isPaused")
-            device_id = data.get("device")
-
-        hub_online: bool | None = None
-        hub_detail = "Unknown"
-        if device_id:
-            async with client.http_session.get(f"{API_BASE_URL}/1/devices/{device_id}/lcg") as lcg_resp:
-                if lcg_resp.status == 200:
-                    lcg_data = (await lcg_resp.json()).get("data") or {}
-                    country = lcg_data.get("country")
-                    hub_online = True
-                    hub_detail = f"Online ({country})" if country else "Online"
-                elif lcg_resp.status == 404:
-                    hub_online = False
-                    hub_detail = "Offline"
-
-        if is_paused is True:
-            state_line = "⏸️ **Paused**"
-        elif hub_online is False:
-            state_line = "⚠️ **Unpaused, but hub is offline**"
-        elif is_paused is False:
-            state_line = "✅ **Unpaused & Working**"
-        else:
-            state_line = "⚠️ **API reachable (pause state unknown)**"
-
-        pause_text = "Yes" if is_paused is True else ("No" if is_paused is False else "Unknown")
-        await interaction.followup.send(
-            f"{state_line}\n"
-            f"- **Shocker:** `{shocker_name}` (Paused: `{pause_text}`)\n"
-            f"- **Hub:** `{hub_detail}`\n"
-            f"- **Latency:** API `{api_ms:.0f} ms` | Bot `{bot_ms} ms`",
-            ephemeral=ephemeral,
+    (api_key, api_text, api_ms), (shocker_key, shocker_text, device_id, shocker_ms) = (
+        await asyncio.gather(
+            check_api_state(client.http_session),
+            check_shocker_state(client.http_session),
         )
-    except Exception as exc:
-        await interaction.followup.send(
-            f"❌ Failed to reach OpenShock API: `{exc}`\n"
-            f"Bot latency: `{bot_ms} ms`",
-            ephemeral=ephemeral,
-        )
+    )
+    hub_key, hub_text = await check_hub_state(client.http_session, device_id)
+
+    issues: list[str] = []
+    if api_key == "paused":
+        issues.append("API paused")
+    elif api_key != "ok":
+        issues.append("API error")
+
+    if shocker_key == "paused":
+        issues.append("Shocker paused")
+    elif shocker_key != "ok":
+        issues.append("Shocker error")
+
+    if hub_key == "offline":
+        issues.append("Hub offline")
+    elif hub_key != "ok":
+        issues.append("Hub unavailable")
+
+    if not issues:
+        header = "✅ **All systems ready**"
+    else:
+        header = f"⚠️ **Not ready** ({', '.join(issues)})"
+
+    measured_ms = api_ms if api_ms is not None else shocker_ms
+    api_latency_str = f"`{measured_ms:.0f} ms`" if measured_ms is not None else "`N/A`"
+
+    await interaction.followup.send(
+        f"{header}\n"
+        f"- **API:** {api_text}\n"
+        f"- **Shocker:** {shocker_text}\n"
+        f"- **Hub:** {hub_text}\n"
+        f"- **Latency:** API {api_latency_str} | Bot `{bot_ms} ms`",
+        ephemeral=ephemeral,
+    )
 
 
 if __name__ == "__main__":
