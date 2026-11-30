@@ -181,6 +181,62 @@ async def control(
 
 
 @client.tree.command(
+    name="stop",
+    description="Admin-only: send a Stop command to the OpenShock device.",
+)
+@app_commands.describe(
+    ephemeral="Only show the response to you (default: False)",
+)
+async def stop(
+    interaction: discord.Interaction,
+    ephemeral: bool = False,
+) -> None:
+    if interaction.user.id != ADMIN_USER_ID:
+        await interaction.response.send_message(
+            "You are not authorized to use this command.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=ephemeral)
+
+    payload = {
+        "shocks": [
+            {
+                "id": OPENSHOCK_SHOCKER_UUID,
+                "type": "Stop",
+                "intensity": 0,
+                "duration": 300,
+                "exclusive": True,
+            }
+        ],
+        "customName": "discord-bot",
+    }
+
+    t0 = time.perf_counter()
+    try:
+        assert client.http_session is not None
+        async with client.http_session.post(CONTROL_URL, json=payload) as resp:
+            ms = (time.perf_counter() - t0) * 1000
+            if 200 <= resp.status < 300:
+                await interaction.followup.send(
+                    f"Sent **Stop** -> HTTP `{resp.status}` ({ms:.0f} ms)",
+                    ephemeral=ephemeral,
+                )
+            else:
+                body = await resp.text()
+                await interaction.followup.send(
+                    f"OpenShock API error (HTTP `{resp.status}`): `{body[:200]}`",
+                    ephemeral=ephemeral,
+                )
+    except Exception as exc:
+        await interaction.followup.send(
+            f"Failed to send command: `{exc}`",
+            ephemeral=ephemeral,
+        )
+
+
+@client.tree.command(
     name="status",
     description="Admin-only: customize the bot's Discord status.",
 )
